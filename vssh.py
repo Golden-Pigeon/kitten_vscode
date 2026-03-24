@@ -3,6 +3,7 @@ import sys
 import base64
 import json
 import socket
+import shutil
 from typing import List, Optional
 
 # ==============================================================================
@@ -10,8 +11,20 @@ from typing import List, Optional
 # ==============================================================================
 DEFAULT_SOCKET_PATH = "~/.cache/mykitty.sock"
 
-# [macOS 专用路径]
-VSCODE_BIN_PATH = '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code'
+# [本地客户端 VS Code 启动命令]
+VSCODE_BIN_ENV_VAR = "VSSH_VSCODE_BIN"
+MACOS_VSCODE_CANDIDATES = (
+    "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+    "~/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+)
+LINUX_VSCODE_CANDIDATES = (
+    "/usr/bin/code",
+    "/usr/local/bin/code",
+    "/snap/bin/code",
+    "/usr/share/code/bin/code",
+    "~/.local/share/flatpak/exports/bin/com.visualstudio.code",
+    "/var/lib/flatpak/exports/bin/com.visualstudio.code",
+)
 # ==============================================================================
 
 def find_target_host(args: List[str]) -> Optional[str]:
@@ -53,6 +66,40 @@ def get_local_socket_path():
         
     return None
 
+def is_executable_file(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+def resolve_vscode_bin_path() -> Optional[str]:
+    candidates: list[str] = []
+
+    override = os.environ.get(VSCODE_BIN_ENV_VAR, "").strip()
+    if override:
+        candidates.append(os.path.expanduser(override))
+
+    for command in ("code", "code-insiders"):
+        resolved = shutil.which(command)
+        if resolved:
+            candidates.append(resolved)
+
+    if sys.platform == "darwin":
+        candidates.extend(os.path.expanduser(path) for path in MACOS_VSCODE_CANDIDATES)
+    elif sys.platform.startswith("linux"):
+        candidates.extend(os.path.expanduser(path) for path in LINUX_VSCODE_CANDIDATES)
+
+    for candidate in candidates:
+        if is_executable_file(candidate):
+            return candidate
+
+    return None
+
+def print_vscode_not_found_error():
+    print("\n\033[91m[Fatal Error] VS Code CLI not found on local client!\033[0m")
+    print(f"Set \033[1m{VSCODE_BIN_ENV_VAR}\033[0m to the absolute path of your local VS Code launcher.")
+    print("Examples:")
+    print("  macOS: export VSSH_VSCODE_BIN='/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code'")
+    print("  Linux: export VSSH_VSCODE_BIN='/usr/bin/code'")
+    print("\nAuto-detection checks `code`, `code-insiders`, and common install paths for macOS/Linux.")
+
 # --- 远程脚本 ---
 REMOTE_SCRIPT_RAW = r"""#!/bin/sh
 if [ -z "$KITTY_SSH_ALIAS" ]; then
@@ -68,7 +115,7 @@ import sys, socket, json, os
 
 socket_path = os.environ.get('KITTY_REMOTE_SOCKET')
 uri = sys.argv[1]
-vscode_path = 'VSCODE_PATH_PLACEHOLDER'
+vscode_path = VSCODE_PATH_PLACEHOLDER
 
 payload = {
     'cmd': 'launch',
@@ -121,14 +168,22 @@ def main(args: list[str]):
         print("Please ensure your \033[1m~/.config/kitty/kitty.conf\033[0m contains:")
         print("  \033[93mallow_remote_control yes\033[0m")
         print(f"  \033[93mlisten_on unix:{config_path}\033[0m")
-        print("\nAnd don't forget to \033[1mFully Quit (Cmd+Q)\033[0m and restart Kitty.")
+        print("\nAfter updating the config, fully quit Kitty and start it again.")
+        return
+
+    vscode_bin_path = resolve_vscode_bin_path()
+    if not vscode_bin_path:
+        print_vscode_not_found_error()
         return
 
     remote_socket = f"/tmp/kitty_remote_{os.getpid()}.sock"
     remote_bin_dir = f"/tmp/kitty_vssh_bin_{os.getpid()}"
     remote_script_path = f"{remote_bin_dir}/code"
 
-    final_script_content = REMOTE_SCRIPT_RAW.replace('VSCODE_PATH_PLACEHOLDER', VSCODE_BIN_PATH)
+    final_script_content = REMOTE_SCRIPT_RAW.replace(
+        'VSCODE_PATH_PLACEHOLDER',
+        json.dumps(vscode_bin_path),
+    )
 
     script_b64 = base64.b64encode(final_script_content.encode('utf-8')).decode('ascii')
     decode_cmd = "(base64 -d 2>/dev/null || base64 -D)"
